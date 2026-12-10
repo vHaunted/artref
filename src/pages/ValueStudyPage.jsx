@@ -5,6 +5,8 @@ import { gaussianBlur } from '../algorithms/blur'
 import { flipImage } from '../algorithms/flip'
 import { samplePixel } from '../algorithms/colorPicker'
 import { drawGrid } from '../lib/grid'
+import { useAuth } from '../lib/AuthContext'
+import { api } from '../lib/api'
 
 const MAX_SIDE = 1600
 const MAX_BLUR = 0.04 // 100% на повзунку Squint = розмиття на 4% довшої сторони зображення
@@ -60,6 +62,8 @@ function Slider({ label, value, min, max, step = 1, unit = '', disabled = false,
 }
 
 export default function ValueStudyPage() {
+  const { user } = useAuth()
+
   const [image, setImage] = useState(null)
   const [s, setS] = useState(DEFAULTS)
   const [grid, setGrid] = useState(GRID_DEFAULTS)
@@ -72,6 +76,11 @@ export default function ValueStudyPage() {
   const [point, setPoint] = useState(null) // where the eyedropper was clicked
   const [copied, setCopied] = useState(false)
   const [message, setMessage] = useState('')
+
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [saveError, setSaveError] = useState('')
+
   const fileInput = useRef()
   const originalCanvas = useRef()
   const resultCanvas = useRef()
@@ -117,19 +126,44 @@ export default function ValueStudyPage() {
     }
   }
 
-  // Download the edited image together with the grid (if it is switched on)
-  function download() {
+    // The edited image together with the grid (if it is switched on), on one canvas
+  function renderExport() {
     const out = document.createElement('canvas')
     out.width = image.w
     out.height = image.h
     const ctx = out.getContext('2d')
     ctx.drawImage(resultCanvas.current, 0, 0)
     drawGrid(ctx, image.w, image.h, grid)
+    return out
+  }
 
+  function download() {
     const a = document.createElement('a')
-    a.href = out.toDataURL('image/png')
+    a.href = renderExport().toDataURL('image/png')
     a.download = 'value-study.png'
     a.click()
+  }
+
+  // Save the same picture to the user's profile, together with the settings it was made with
+  async function saveToProfile() {
+    if (saving) return
+    setSaving(true)
+    setSaveError('')
+    try {
+      const blob = await new Promise((resolve) => renderExport().toBlob(resolve, 'image/webp', 0.9))
+      if (!blob) throw new Error('Could not prepare the image.')
+      const form = new FormData()
+      form.append('image', blob, blob.type === 'image/png' ? 'study.png' : 'study.webp')
+      form.append('kind', 'analysis')
+      form.append('settings', JSON.stringify({ ...s, flipH, flipV, grid: grid.enabled ? grid : null }))
+      await api('/images', { method: 'POST', form })
+      setSaved(true)
+      setTimeout(() => setSaved(false), 2000)
+    } catch (e) {
+      setSaveError(e.message)
+    } finally {
+      setSaving(false)
+    }
   }
 
   // Ctrl+V / Cmd+V anywhere on the page
@@ -238,7 +272,7 @@ export default function ValueStudyPage() {
         if (file && file.type.startsWith('image/')) loadBlob(file)
       }}
     >
-      <h1 className="title"><small>Value</small> <em>Study</em></h1>
+      <h1 className="title"><em>Value Study</em></h1>
       <p className="lead">Simplify an image into light, middle and dark values, or explore its colours.</p>
 
       <input
@@ -390,11 +424,23 @@ export default function ValueStudyPage() {
 
               {!colorOnOriginal && <button className="btn peek-dup" {...peekProps}>Hold to see original (O)</button>}
 
+            {/* DOWNLOAD ============================== */}
               <div className="chips">
                 <button className="btn small" onClick={download}>Download PNG</button>
+                {user && (
+                  <button className="btn small" onClick={saveToProfile} disabled={saving}>
+                    {saved ? 'Saved ✓' : saving ? 'Saving…' : 'Save to profile'}
+                  </button>
+                )}
                 <button className="btn small" onClick={() => fileInput.current.click()}>Upload another</button>
                 <button className="btn small" onClick={pasteFromClipboard}>Paste another</button>
               </div>
+              {!user && (
+                <p className="hint">
+                  <a href="/login" target="_blank" rel="noreferrer">Log in</a> to save this image to your profile.
+                </p>
+              )}
+              {saveError && <p className="form-msg error">{saveError}</p>}
             </>
           }
         />

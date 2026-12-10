@@ -1,6 +1,8 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { extractPalette } from '../algorithms/palette'
+import { evaluatePalette } from '../algorithms/paletteMetrics'
 import { composeWithPalette } from '../lib/paletteExport'
+
 
 const POSITIONS = [
   ['top', 'Top'],
@@ -19,9 +21,22 @@ export default function ColorAnalysisPanel({ imageData, source, onSourceChange }
   const composed = useRef(null)
 
   // Палітра завжди рахується в просторі Lab: він точніше відповідає сприйняттю кольору оком
+  // const palette = useMemo(
+  //   () => extractPalette(imageData, deferredK, { space: 'lab' }),
+  //   [imageData, deferredK]
+  // )
+
+  const [space, setSpace] = useState('lab')
+
   const palette = useMemo(
-    () => extractPalette(imageData, deferredK, { space: 'lab' }),
-    [imageData, deferredK]
+    () => extractPalette(imageData, deferredK, { space }),
+    [imageData, deferredK, space]
+  )
+
+  // Середня різниця між пікселем і найближчим кольором палітри (менше = краще)
+  const error = useMemo(
+    () => evaluatePalette(imageData, palette.colors),
+    [imageData, palette]
   )
 
   // "Зображення + палітра": будуємо та показуємо маленький попередній перегляд
@@ -64,6 +79,15 @@ export default function ColorAnalysisPanel({ imageData, source, onSourceChange }
         <input type="range" min={2} max={10} value={k} onChange={(e) => setK(Number(e.target.value))} />
         <output>{k}</output>
       </label>
+      {/* TEMP */}
+      <div className="chips">
+        <button className={space === 'rgb' ? 'btn small active' : 'btn small'} onClick={() => setSpace('rgb')}>
+          RGB
+        </button>
+        <button className={space === 'lab' ? 'btn small active' : 'btn small'} onClick={() => setSpace('lab')}>
+          Lab
+        </button>
+      </div>
 
       <div className="swatches">
         {palette.colors.map((c, i) => (
@@ -77,6 +101,11 @@ export default function ColorAnalysisPanel({ imageData, source, onSourceChange }
           </div>
         ))}
       </div>
+
+      {/* TEMP */}
+      <small>
+        Mean ΔE76: {error.deltaE76.toFixed(2)} · ΔE2000: {error.deltaE2000.toFixed(2)}
+      </small>
 
       <h3>Distribution</h3>
       <div className="dist-bar">

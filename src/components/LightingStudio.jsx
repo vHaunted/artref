@@ -6,6 +6,9 @@ import * as THREE from 'three'
 import ModelObject, { FLOOR_Y } from './ModelObject'
 import ModelCredit from './ModelCredit'
 import Workspace from './Workspace'
+import ToneFilter, { HANDLE_LAYER, TONE_DEFAULTS, isToneActive } from './ToneFilter'
+import { useAuth } from '../lib/AuthContext'
+import { api } from '../lib/api'
 
 const R = 3.4          // radius of the light sphere around the model
 const MAX_LIGHTS = 4
@@ -28,7 +31,7 @@ const toAngles = (p) => ({
 })
 
 const DEFAULT_SETUP = [{ az: -40, el: 35, intensity: 3.5 }]
-const DEFAULT_SETTINGS = { ambient: 0.15, shadows: true, ground: false, neutral: true, wireframe: false, opacity: 1, lineWidth: 3, grid: false, gridCell: 0.5, bg: '#efece0' }
+const DEFAULT_SETTINGS = { ambient: 0.15, shadows: false, ground: false, neutral: true, wireframe: false, opacity: 1, lineWidth: 3, grid: false, gridCell: 0.5, bg: '#efece0', ...TONE_DEFAULTS }
 
 const PRESETS = {
   Rembrandt: [{ az: -45, el: 40, intensity: 4 }, { az: 70, el: 5, intensity: 0.6 }],
@@ -60,8 +63,18 @@ function FitCamera() {
   return null
 }
 
+// Ручки світла лежать на окремому шарі (щоб фільтр тональностей їх не чіпав),
+// а камера має бачити обидва шари
+function SeeHandles() {
+  const camera = useThree((state) => state.camera)
+  useEffect(() => {
+    camera.layers.enable(HANDLE_LAYER)
+  }, [camera])
+  return null
+}
+
 // A small ball you can drag around the model
-function LightHandle({ light, selected, onSelect, onMove, onDragChange }) {
+function LightHandle({ light, selected, hidden, onSelect, onMove, onDragChange }) {
   const sphere = useMemo(() => new THREE.Sphere(new THREE.Vector3(), R), [])
   const hit = useMemo(() => new THREE.Vector3(), [])
   const dragging = useRef(false)
@@ -72,6 +85,8 @@ function LightHandle({ light, selected, onSelect, onMove, onDragChange }) {
       {/* <Line points={[pos, [0, 0, 0]]} color={light.color} lineWidth={1} /> */}
       <mesh
         position={pos}
+        layers={HANDLE_LAYER}
+        visible={!hidden}
         scale={selected ? 0.5 : 1}
         onPointerOver={() => (document.body.style.cursor = 'grab')}
         onPointerOut={() => (document.body.style.cursor = 'auto')}
@@ -99,18 +114,36 @@ function LightHandle({ light, selected, onSelect, onMove, onDragChange }) {
   )
 }
 
-function Slider({ label, value, min, max, step, unit = '', onChange }) {
+function Slider({ label, value, min, max, step, unit = '', disabled = false, onChange }) {
   return (
     <label className="field">
       <span>{label}</span>
-      <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} />
+      <input type="range" min={min} max={max} step={step} value={value} disabled={disabled} onChange={(e) => onChange(Number(e.target.value))} />
       <output>{Math.round(value * 10) / 10}{unit}</output>
     </label>
   )
 }
 
+// Чекаємо n кадрів анімації (щоб сцена встигла перемалюватись)
+const nextFrames = (n) =>
+  new Promise((resolve) => {
+    const step = (left) => (left === 0 ? resolve() : requestAnimationFrame(() => step(left - 1)))
+    step(n)
+  })
+
+// Знімок canvas у стиснений WebP (не більше 1600 px по довшій стороні)
+function canvasToBlob(canvas, maxSide = 1600) {
+  const scale = Math.min(1, maxSide / Math.max(canvas.width, canvas.height))
+  const out = document.createElement('canvas')
+  out.width = Math.round(canvas.width * scale)
+  out.height = Math.round(canvas.height * scale)
+  out.getContext('2d').drawImage(canvas, 0, 0, out.width, out.height)
+    return new Promise((resolve) => out.toBlob(resolve, 'image/png'))
+}
+
 export default function LightingStudio({ model }) {
   const navigate = useNavigate()
+  const { user } = useAuth()
 
   // models that stand on the floor get the ground plane switched on from the start
   const initialSettings = { ...DEFAULT_SETTINGS, ground: Boolean(model.onFloor) }
@@ -120,12 +153,19 @@ export default function LightingStudio({ model }) {
   const [dragging, setDragging] = useState(false)
   const [s, setS] = useState(initialSettings)
   const [seed, setSeed] = useState(newSeed)
+  const [peek, setPeek] = useState(false) // тримаємо кнопку, щоб побачити оригінал без фільтра
   const controls = useRef()
+  const glRef = useRef() // рендерер three.js, потрібен для знімка сцени
+  const [handlesHidden, setHandlesHidden] = useState(false) // на час знімка ручки світла ховаємо
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [saveError, setSaveError] = useState('')
 
   const active = lights.find((l) => l.id === selectedId) ?? lights[0]
 
   const update = (id, patch) => setLights((ls) => ls.map((l) => (l.id === id ? { ...l, ...patch } : l)))
   const setting = (key, value) => setS((prev) => ({ ...prev, [key]: value }))
+  const toneActive = isToneActive(s)
   const randomise = () => setSeed(newSeed())
 
   const addLight = () => {
@@ -145,6 +185,40 @@ export default function LightingStudio({ model }) {
     controls.current?.reset()
   }
 
+  // Зберегти поточний вигляд моделі (зі світлом і тональностями) у профіль як зображення
+  async function saveToProfile() {
+    if (!glRef.current || saving) return
+    setSaving(true)
+    setSaveError('')
+    setHandlesHidden(true)
+    try {
+      await nextFrames(3)
+      const blob = await canvasToBlob(glRef.current.domElement)
+      if (!blob) throw new Error('Could not take a picture of the scene.')
+      const form = new FormData()
+      form.append('image', blob, blob.type === 'image/png' ? 'model.png' : 'model.webp')
+      form.append('kind', 'model')
+      form.append('modelId', model.id)
+      form.append('title', model.name.slice(0, 80))
+      form.append(
+        'settings',
+        JSON.stringify({
+          lights: lights.map(({ az, el, intensity, color, on }) => ({ az, el, intensity, color, on })),
+          scene: s,
+          seed,
+        })
+      )
+      await api('/images', { method: 'POST', form })
+      setSaved(true)
+      setTimeout(() => setSaved(false), 2000)
+    } catch (e) {
+      setSaveError(e.message)
+    } finally {
+      setHandlesHidden(false)
+      setSaving(false)
+    }
+  }
+
   // keys: 1-4 switch lights on/off, R randomises compositions
   useEffect(() => {
     const onKey = (e) => {
@@ -159,9 +233,37 @@ export default function LightingStudio({ model }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [lights, model])
 
+  // O (тримати): показати оригінал, як у Reference Analysis
+  useEffect(() => {
+    const down = (e) => { if ((e.key === 'o' || e.key === 'O') && !e.repeat) setPeek(true) }
+    const up = (e) => { if (e.key === 'o' || e.key === 'O') setPeek(false) }
+    const blur = () => setPeek(false)
+    window.addEventListener('keydown', down)
+    window.addEventListener('keyup', up)
+    window.addEventListener('blur', blur)
+    return () => {
+      window.removeEventListener('keydown', down)
+      window.removeEventListener('keyup', up)
+      window.removeEventListener('blur', blur)
+    }
+  }, [])
+
+  const peekProps = {
+    onPointerDown: () => setPeek(true),
+    onPointerUp: () => setPeek(false),
+    onPointerLeave: () => setPeek(false),
+    onPointerCancel: () => setPeek(false),
+    onContextMenu: (e) => e.preventDefault(),
+  }
+
   const stage = (
     <div className="viewer">
-      <Canvas shadows camera={{ position: [0, 1.5, 9], fov: 40 }}>
+      <Canvas
+        shadows
+        gl={{ preserveDrawingBuffer: true }}
+        onCreated={({ gl }) => { glRef.current = gl }}
+        camera={{ position: [0, 1.5, 9], fov: 40 }}
+      >
         <color attach="background" args={[s.bg]} />
         <ambientLight intensity={s.ambient} />
 
@@ -189,13 +291,6 @@ export default function LightingStudio({ model }) {
           />
         </Suspense>
 
-        {s.ground && (
-          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, FLOOR_Y - 0.002, 0]} receiveShadow>
-            <planeGeometry args={[30, 30]} />
-            <meshStandardMaterial color="#d9d4c7" roughness={1} />
-          </mesh>
-        )}
-
         {s.grid && (
           <Grid
             position={[0, FLOOR_Y + 0.002, 0]}
@@ -216,6 +311,7 @@ export default function LightingStudio({ model }) {
             key={l.id}
             light={l}
             selected={l.id === active?.id}
+            hidden={handlesHidden}
             onSelect={setSelectedId}
             onMove={(id, angles) => update(id, angles)}
             onDragChange={setDragging}
@@ -232,6 +328,8 @@ export default function LightingStudio({ model }) {
           maxDistance={30}
         />
         <FitCamera />
+        <SeeHandles />
+        {toneActive && <ToneFilter tone={peek ? TONE_DEFAULTS : s} bg={s.bg} />}
       </Canvas>
     </div>
   )
@@ -294,7 +392,6 @@ export default function LightingStudio({ model }) {
       )}
       <div className="chips">
         <button className={s.shadows ? 'btn small active' : 'btn small'} onClick={() => setting('shadows', !s.shadows)}>Shadows</button>
-        <button className={s.ground ? 'btn small active' : 'btn small'} onClick={() => setting('ground', !s.ground)}>Ground</button>
         <button className={s.neutral ? 'btn small active' : 'btn small'} onClick={() => setting('neutral', !s.neutral)}>Neutral material</button>
         <button className={s.wireframe ? 'btn small active' : 'btn small'} onClick={() => setting('wireframe', !s.wireframe)}>Wireframe</button>
         <button className={s.grid ? 'btn small active' : 'btn small'} onClick={() => setting('grid', !s.grid)}>Perspective grid</button>
@@ -309,10 +406,41 @@ export default function LightingStudio({ model }) {
         <input type="color" value={s.bg} onChange={(e) => setting('bg', e.target.value)} />
       </label>
 
+      <h3>Tones</h3>
+      <div className="chips">
+        <button className={s.gray ? 'btn small active' : 'btn small'} onClick={() => setting('gray', !s.gray)}>Black &amp; white</button>
+        <button className={s.limit ? 'btn small active' : 'btn small'} onClick={() => setting('limit', !s.limit)}>Limit tones</button>
+      </div>
+      <Slider label="Tones" value={s.tones} min={2} max={12} step={1} disabled={!s.limit} onChange={(v) => setting('tones', v)} />
+      {s.limit && (
+        <div className="tone-strip">
+          {Array.from({ length: s.tones }, (_, i) => {
+            const v = Math.round((i * 255) / (s.tones - 1))
+            return <span key={i} style={{ background: `rgb(${v},${v},${v})` }} />
+          })}
+        </div>
+      )}
+      <Slider label="Contrast" value={s.contrast} min={-100} max={100} step={1} onChange={(v) => setting('contrast', v)} />
+      <Slider label="Brightness" value={s.brightness} min={-100} max={100} step={1} onChange={(v) => setting('brightness', v)} />
+      <div className="chips">
+        {toneActive && <button className="btn small" {...peekProps}>Hold to see original (O)</button>}
+        <button className="btn small" onClick={() => setS((prev) => ({ ...prev, ...TONE_DEFAULTS }))}>Reset tones</button>
+      </div>
       <div className="chips">
         <button className="btn small" onClick={() => controls.current?.reset()}>Reset camera</button>
         <button className="btn small" onClick={resetAll}>Reset all</button>
       </div>
+
+      {user ? (
+        <button className="btn small" onClick={saveToProfile} disabled={saving}>
+          {saved ? 'Saved ✓' : saving ? 'Saving…' : 'Save to profile'}
+        </button>
+      ) : (
+        <p className="hint">
+          <a href="/login" target="_blank" rel="noreferrer">Log in</a> to save this view to your profile.
+        </p>
+      )}
+      {saveError && <p className="form-msg error">{saveError}</p>}
     </>
   )
 
@@ -320,7 +448,12 @@ export default function LightingStudio({ model }) {
     <Workspace
       title={model.name}
       onExit={() => navigate('/explore')}
-      barActions={model.composition && <button className="ws-btn" onClick={randomise}>Randomise</button>}
+      barActions={(
+        <>
+          {toneActive && <button className="ws-btn" title="Hold to see the original" {...peekProps}>Original</button>}
+          {model.composition && <button className="ws-btn" onClick={randomise}>Randomise</button>}
+        </>
+      )}
       stage={stage}
       footer={<ModelCredit model={model} />}
       panel={panel}
